@@ -270,3 +270,57 @@ go test ./...
 cd web && npm test && npm run build
 ```
 
+
+
+### Per-key credential group access
+
+An alias reference can narrow its global targets to a key-specific set of groups:
+
+```yaml
+aliases:
+  - alias: shared-model
+    targets:
+      - {provider: codex, target_model: upstream-model, group: "classify:account-a"}
+      - {provider: codex, target_model: upstream-model, group: "classify:account-b"}
+keys:
+  - id: client
+    enabled: true
+    key_hash: "<existing hash>"
+    aliases:
+      - alias: shared-model
+        allowed_groups: ["classify:account-a", "classify:account-b"]
+```
+
+`allowed_groups` is optional per alias. Omission/null preserves legacy target
+selection. An explicit empty list denies all targets for that alias and survives
+JSON/YAML persistence. Unknown groups match nothing; ungrouped targets never match
+a scoped reference. Other aliases on the same key can retain legacy behavior.
+Group strings use the existing `classify:<name>` or built-in tier syntax.
+
+For scoped aliases, targets sharing the same provider and upstream model form a
+single credential pool across the allowed groups. The scheduler skips unavailable,
+quota-exhausted and nonpositive-weight candidates and can select another authorized
+account without changing the model name in the client. Different provider/model
+pairs still use the alias dispatch policy; this does not add cross-provider
+failure retries or migrate an already-started streaming response.
+
+The group union remains an access boundary even with
+`global_weighted_round_robin: true`. Hosts must propagate frontend-auth metadata
+to `scheduler.pick`; missing scope metadata on a scoped request returns
+`auth_not_found` instead of entering the unrestricted pool. Use an Authorization
+header for scoped keys: query-only authentication is rejected for scoped aliases
+so hosts dropping metadata cannot bypass the boundary. Legacy unscoped keys keep
+their existing behavior.
+
+The management key create/update/list APIs preserve `allowed_groups`, including
+pricing overrides and reloads. `GET /plugins/cpa-key-policy/settings` advertises
+`"per_key_allowed_groups": true` for provisioning clients to check before enabling
+this feature; older versions silently ignore unknown JSON fields. Existing
+`/models` exposure rules still apply; model-list response filtering is a separate
+host/API responsibility.
+
+Credential classification is the account boundary: give each account its own
+non-overlapping group and restrict its targets to models that account may serve.
+Matching multiple accounts with one broad classify rule grants access to that
+whole group. Updating an alias re-evaluates every key's filter, so adding a new
+target in a different group does not grant that account to existing scoped keys.
