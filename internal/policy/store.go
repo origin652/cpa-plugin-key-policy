@@ -761,7 +761,7 @@ func (s *Store) findBySecret(raw string) *KeyConfig {
 	}
 	copy := *key
 	copy.Models = append([]ModelRule(nil), key.Models...)
-	copy.Aliases = append([]KeyAliasRef(nil), key.Aliases...)
+	copy.Aliases = cloneAliasRefs(key.Aliases)
 	return &copy
 }
 
@@ -788,7 +788,7 @@ func (s *Store) findBySecretWhenEnabled(raw string) (*KeyConfig, bool) {
 	}
 	copy := *key
 	copy.Models = append([]ModelRule(nil), key.Models...)
-	copy.Aliases = append([]KeyAliasRef(nil), key.Aliases...)
+	copy.Aliases = cloneAliasRefs(key.Aliases)
 	return &copy, true
 }
 
@@ -819,7 +819,7 @@ func (s *Store) findByID(id string) *KeyConfig {
 	}
 	copy := *key
 	copy.Models = append([]ModelRule(nil), key.Models...)
-	copy.Aliases = append([]KeyAliasRef(nil), key.Aliases...)
+	copy.Aliases = cloneAliasRefs(key.Aliases)
 	return &copy
 }
 
@@ -871,7 +871,7 @@ func resolveAliasRefsToModels(refs []KeyAliasRef, aliases map[string]*AliasMappi
 		if !ok {
 			continue
 		}
-		for _, t := range a.Targets {
+		for _, t := range scopedTargets(ref, a.Targets) {
 			rule := ModelRule{
 				Alias:       a.Alias,
 				Provider:    t.Provider,
@@ -917,7 +917,7 @@ func (s *Store) keysSnapshotLocked() []KeyConfig {
 	for _, key := range s.keys {
 		copy := *key
 		copy.Models = append([]ModelRule(nil), key.Models...)
-		copy.Aliases = append([]KeyAliasRef(nil), key.Aliases...)
+		copy.Aliases = cloneAliasRefs(key.Aliases)
 		keys = append(keys, copy)
 	}
 	// Bug 5 fix: stable order by ID so list APIs and frontend rendering are

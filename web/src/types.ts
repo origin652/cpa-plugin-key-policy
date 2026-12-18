@@ -180,6 +180,7 @@ export interface ClassifyRule {
 // KeyAliasRef is a key's reference to a global alias, with optional per-key
 // price overrides (null = use global default).
 export interface KeyAliasRef {
+  allowed_groups?: string[] | null;
   alias: string;
   input_price_per_million?: number | null;
   output_price_per_million?: number | null;

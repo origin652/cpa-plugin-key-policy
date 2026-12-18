@@ -148,6 +148,11 @@ func (a *App) authenticate(raw []byte) ([]byte, error) {
 		"key_id":          decision.KeyID,
 		"requested_model": decision.Requested,
 	}
+	if _, scoped := policy.ScopedGroups(decision.Rule.Group); scoped && policy.ExtractAPIKey(req.Headers, nil) == "" {
+		// Scoped keys require headers, so old hosts dropping metadata cannot
+		// silently send query-authenticated requests to their native scheduler.
+		return OKEnvelope(FrontendAuthResponse{Authenticated: false})
+	}
 	if decision.Rule.Alias != "" {
 		meta["alias"] = decision.Rule.Alias
 		meta["target_provider"] = decision.Rule.Provider
@@ -270,7 +275,11 @@ func (a *App) pickScheduler(raw []byte) ([]byte, error) {
 	}
 	group := schedulerGroupFromMetadata(req.Options.Metadata)
 	globalMode := a.store.GlobalWeightedRoundRobin()
-	if globalMode {
+	_, scoped := policy.ScopedGroups(group)
+	if a.store.RequiresGroupFilter(http.Header(req.Options.Headers), schedulerRequestedAlias(req.Options.Metadata)) && !scoped {
+		return ErrorEnvelope("auth_not_found", "scoped key requires group metadata", http.StatusServiceUnavailable), nil
+	}
+	if globalMode && !scoped {
 		if !a.store.OwnsRequestKey(http.Header(req.Options.Headers)) {
 			// 全局模式仅接管插件自有密钥，原生密钥仍由 CPA 调度。
 			return OKEnvelope(SchedulerPickResponse{Handled: false})
@@ -280,7 +289,7 @@ func (a *App) pickScheduler(raw []byte) ([]byte, error) {
 		// 无组兼容路径只能影响插件自己的密钥，原生密钥仍由 CPA 调度。
 		return OKEnvelope(SchedulerPickResponse{Handled: false})
 	}
-	if len(req.Candidates) == 0 {
+	if len(req.Candidates) == 0 && !scoped {
 		return OKEnvelope(SchedulerPickResponse{Handled: false})
 	}
 
@@ -342,6 +351,14 @@ func schedulerCandidateUsable(status string) bool {
 // If no custom rule matches, it falls back to the built-in plan_type/tier
 // detection. Uses an ID-level cache for performance with large auth-file sets.
 func (a *App) candidateMatchesGroup(cand SchedulerAuthCandidate, group string) bool {
+	if allowed, scoped := policy.ScopedGroups(group); scoped {
+		for _, g := range allowed {
+			if a.candidateMatchesGroup(cand, g) {
+				return true
+			}
+		}
+		return false
+	}
 	groups := a.candidateGroups(cand)
 	for _, g := range groups {
 		if g == group {
@@ -476,6 +493,11 @@ func schedulerGroupFromMetadata(meta map[string]any) string {
 	}
 }
 
+func schedulerRequestedAlias(meta map[string]any) string {
+	alias, _ := meta["requested_model"].(string)
+	return alias
+}
+
 // finalized, already-parsed token record here after every request completes —
 // streaming and non-streaming alike. This is the billing path that covers
 // streaming (the host never invokes response.intercept_after on streams).
@@ -596,6 +618,7 @@ type schedulerSettingsRequest struct {
 func (a *App) schedulerSettings() ManagementResponse {
 	return jsonResponse(http.StatusOK, map[string]any{
 		"global_weighted_round_robin": a.store.GlobalWeightedRoundRobin(),
+		"per_key_allowed_groups":      true,
 	})
 }
 
@@ -743,6 +766,8 @@ func (a *App) patchKey(body []byte) ManagementResponse {
 	}
 	if req.Models != nil {
 		current.Models = req.Models
+	} else {
+		current.Models = nil // derived fields are not an update to global mappings
 	}
 	if req.Aliases != nil {
 		current.Aliases = req.Aliases
@@ -758,7 +783,12 @@ func (a *App) patchKey(body []byte) ManagementResponse {
 	if err := a.store.UpsertKey(*current, true); err != nil {
 		return jsonError(http.StatusBadRequest, "invalid_policy", err.Error())
 	}
-	return jsonResponse(http.StatusOK, map[string]any{"key": a.publicKeyFromConfig(*current)})
+	for _, stored := range a.store.Keys() {
+		if stored.ID == current.ID {
+			return jsonResponse(http.StatusOK, map[string]any{"key": a.publicKeyFromConfig(stored)})
+		}
+	}
+	return jsonError(http.StatusNotFound, "not_found", "key not found after update")
 }
 
 func (a *App) deleteKey(id string) ManagementResponse {
@@ -855,7 +885,7 @@ func (a *App) publicKeyFromConfig(key policy.KeyConfig) publicKey {
 		// would marshal to JSON null, which the UI accesses as .length and
 		// crashes on. Models is derived (resolved from Aliases × global table);
 		// Aliases is the canonical source.
-		Models:              append([]policy.ModelRule{}, key.Models...),
+		Models:              policy.PublicModelRules(key.Models),
 		Aliases:             append([]policy.KeyAliasRef{}, key.Aliases...),
 		DailyLimitUSD:       key.DailyLimitUSD,
 		WeeklyLimitUSD:      key.WeeklyLimitUSD,

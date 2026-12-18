@@ -151,7 +151,9 @@ func (r *ClassifyRule) Compiled() *regexp.Regexp {
 // targets and dispatch mode, but can optionally override pricing per-key.
 // nil pointer fields mean "use the global default".
 type KeyAliasRef struct {
-	Alias string `yaml:"alias" json:"alias"`
+	// nil preserves legacy routing; a present empty list denies all targets.
+	AllowedGroups *[]string `yaml:"allowed_groups,omitempty" json:"allowed_groups,omitempty"`
+	Alias         string    `yaml:"alias" json:"alias"`
 	// Optional per-key price overrides. nil = use global alias pricing.
 	InputPricePerMillion     *float64 `yaml:"input_price_per_million,omitempty" json:"input_price_per_million,omitempty"`
 	OutputPricePerMillion    *float64 `yaml:"output_price_per_million,omitempty" json:"output_price_per_million,omitempty"`
@@ -364,6 +366,10 @@ func migrateModelsToAliases(cfg *Config) {
 		for _, m := range key.Models {
 			al := strings.ToLower(m.Alias)
 			target := AliasTarget{Provider: m.Provider, TargetModel: m.TargetModel, Group: m.Group}
+			// Internal scoped groups are derived metadata, never global targets.
+			if _, scoped := ScopedGroups(m.Group); scoped {
+				continue
+			}
 			var ai int
 			if idx, ok := existing[al]; ok {
 				// Reuse the existing global alias. Merge this ModelRule's
@@ -581,6 +587,21 @@ func normalizeConfig(cfg *Config) error {
 			if ref.Alias == "" {
 				return fmt.Errorf("key %q alias ref %d: alias name is required", key.ID, j)
 			}
+			if ref.AllowedGroups != nil {
+				groups := make([]string, 0, len(*ref.AllowedGroups))
+				seenGroups := map[string]bool{}
+				for _, group := range *ref.AllowedGroups {
+					group = strings.ToLower(strings.TrimSpace(group))
+					if group == "" || strings.HasPrefix(group, scopedGroupPrefix) {
+						return fmt.Errorf("invalid allowed group for alias %q", ref.Alias)
+					}
+					if !seenGroups[group] {
+						groups = append(groups, group)
+						seenGroups[group] = true
+					}
+				}
+				ref.AllowedGroups = &groups
+			}
 			lk := strings.ToLower(ref.Alias)
 			if _, exists := aliasMap[lk]; !exists {
 				return fmt.Errorf("key %q references unknown alias %q", key.ID, ref.Alias)
@@ -588,6 +609,9 @@ func normalizeConfig(cfg *Config) error {
 			// Self-heal duplicate refs (from a pre-fix migration bug): keep the
 			// first, drop later duplicates, no error.
 			if firstIdx, dupLast := refSeen[lk]; dupLast {
+				if refs[firstIdx].AllowedGroups != nil || ref.AllowedGroups != nil {
+					return fmt.Errorf("duplicate scoped alias %q", ref.Alias)
+				}
 				// Preserve price overrides from the later ref if they exist.
 				if refs[firstIdx].InputPricePerMillion == nil && ref.InputPricePerMillion != nil {
 					refs[firstIdx].InputPricePerMillion = ref.InputPricePerMillion
